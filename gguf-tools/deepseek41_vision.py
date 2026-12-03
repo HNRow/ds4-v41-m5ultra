@@ -44,25 +44,44 @@ def source_shapes():
     return shapes
 
 
+def resolve_vision_source(tensors, name):
+    """解析视觉张量源名称（兼容 0910 的 .mlp. 与 1017 的 .ffn. 命名）。
+
+    关键参数:
+        tensors: 数据源张量字典。
+        name: 目标 GGUF 张量名。
+
+    返回值:
+        实际存在于数据源中的张量键名（不存在时返回原名以触发明确报错）。
+    """
+    if name in tensors:
+        return name
+    alt = name.replace(".mlp.", ".ffn.")
+    if alt in tensors:
+        return alt
+    return name
+
+
 def validate_inventory(tensors):
     selected = {name for name in tensors if name.startswith(("vision.", "aligner.", "image_"))}
-    expected = set(source_shapes())
-    if selected != expected:
-        raise ValueError(f"vision inventory mismatch: missing {sorted(expected - selected)}, "
-                         f"unexpected {sorted(selected - expected)}")
+    expected_sources = {resolve_vision_source(tensors, name) for name in source_shapes()}
+    if selected != expected_sources:
+        raise ValueError(f"vision inventory mismatch: missing {sorted(expected_sources - selected)}, "
+                         f"unexpected {sorted(selected - expected_sources)}")
 
 
 def build_plan(db):
     validate_inventory(db.tensors)
     plan, offset = [], 0
     for name, shape in sorted(source_shapes().items()):
-        info = db.info(name)
+        src_name = resolve_vision_source(db.tensors, name)
+        info = db.info(src_name)
         if info["dtype"] != "BF16" or tuple(info["shape"]) != shape:
-            raise ValueError(f"{name}: expected BF16 {shape}, found {info['dtype']} {info['shape']}")
+            raise ValueError(f"{src_name}: expected BF16 {shape}, found {info['dtype']} {info['shape']}")
         role = "vision" if name.startswith("vision.") else (
             "aligner" if name.startswith("aligner.") else "image_embedding")
         item = TensorPlan(name, tuple(reversed(shape)), QTYPE_BF16, role,
-                          source=name, raw_copy=True)
+                          source=src_name, raw_copy=True)
         item.nbytes = qtype_nbytes(item.qtype, item.shape)
         if item.nbytes != info["nbytes"]:
             raise ValueError(f"{name}: source byte size mismatch")

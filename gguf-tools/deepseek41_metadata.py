@@ -25,7 +25,37 @@ CHECKPOINTS = {
         ("DeepSeek V4.1 Flash", "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash"),
     "1bae0e1088993b9b82de08f59de5be5a34e42170":
         ("DeepSeek V4.1 Flash 1017", "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+    "f07d8148c7432ba5b713af890892fac0d4ae4379":
+        ("DeepSeek V4.1 Flash 1017 Uncensored", "https://huggingface.co/Infatoshi/DeepSeek-V4.1-Flash-1017-MXFP4-uncensored"),
 }
+
+
+def _next_prime_fallback(value):
+    """计算严格大于给定整数的最小素数（在未安装 sympy 时作为确定性回退）。
+
+    关键参数:
+        value: 起始整数（大于等于 2）。
+
+    返回值:
+        严格大于 value 的最小素数。
+    """
+    candidate = int(value) + 1
+    if candidate <= 2:
+        return 2
+    if candidate % 2 == 0:
+        candidate += 1
+    while True:
+        is_p = True
+        limit = int(candidate ** 0.5)
+        divisor = 3
+        while divisor <= limit:
+            if candidate % divisor == 0:
+                is_p = False
+                break
+            divisor += 2
+        if is_p:
+            return candidate
+        candidate += 2
 
 
 def array_record(key, kind, values):
@@ -59,7 +89,10 @@ def compressed_token_map(tokenizer):
 
 def engram_layout(config, tokenizer):
     import numpy as np
-    from sympy import nextprime
+    try:
+        from sympy import nextprime
+    except ImportError:
+        nextprime = _next_prime_fallback
 
     token_map, vocab_size = compressed_token_map(tokenizer)
     if vocab_size != config["engram_compressed_vocab_size"]:
@@ -117,13 +150,14 @@ def metadata(hf_dir, revision):
         raise ValueError("tokenizer has missing IDs")
     special = {item["id"] for item in tok["added_tokens"] if item["special"]}
     merges = [" ".join(pair) if isinstance(pair, list) else pair for pair in tok["model"]["merges"]]
+    clean_config = {k: v for k, v in config.items() if k != "omlx_deepseek_v41"}
     records = [
         kv_string("general.architecture", "deepseek41"),
         kv_string("general.name", name),
         kv_string("general.source.url", url),
         kv_string("general.source.revision", revision),
         kv_u32("general.alignment", GGUF_ALIGNMENT),
-        kv_string("deepseek41.config", json.dumps(config, sort_keys=True, separators=(",", ":"))),
+        kv_string("deepseek41.config", json.dumps(clean_config, sort_keys=True, separators=(",", ":"))),
         kv_string("deepseek41.engram.encoding", "e4m3_e8m0_32_row264"),
         kv_u32_array("deepseek41.engram.layer_ids", layout["layers"]),
         kv_u32_array("deepseek41.engram.rows", layout["rows"]),
