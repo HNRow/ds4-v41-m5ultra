@@ -1,3 +1,14 @@
+## DeepSeek V4.1 Flash on Apple M5 Ultra (Metal 4 / NAX) — `ds4-v41-m5ultra`
+
+> **M5 Ultra 专属优化说明与实测基准（中文）**：详见 [`docs/M5-ULTRA.md`](docs/M5-ULTRA.md)
+>
+> 本分支基于 [`IngeniousIdiocy/ds4-v41-m3ultra`](https://github.com/IngeniousIdiocy/ds4-v41-m3ultra) 与 [`antirez/ds4`](https://github.com/antirez/ds4)，针对 **512 GiB Apple M5 Ultra（80 核 GPU、Metal 4 Neural Accelerators / TensorOps）** 单机运行 `DeepSeek-V4.1-Flash-1017`（MXFP4）完成全链路适配：
+> - **冷预填充加速 `+31.4% ~ +32.1%`**：开启单机 M5 双缓冲打包 NAX `kernel_mul_mm_id_mxfp4_mpp_packed` 与 8K `m32n128` 特化、32 头矩阵核 `prefill_mma`（修复 `prefill_dual_heads` 截流）及 `PREFILL_MATMUL`，8K / 32K 冷预填充达 **`1,752.8 / 1,930.8 tok/s`**（原版 `m3ultra` 基线为 `1,326.5 / 1,468.9 tok/s`）。
+> - **DSpark 投机与多会话解码加速**：开启单机 M5 V4.1 固定路由 `nsg=1 + static_no_table` 解码 MoE 与 `SHORT_MMA`，8K DSpark 达 **`61.47 tok/s`**（`+21.1%`），`1×256` 代码生成达 **`79.35 tok/s`**（`+13.7%`），`8×256` 并发会话达 **`100.13 tok/s`**（`+10.8%`）。
+> - **零下载本地 `oQ4e → GGUF` 转换器与原生局域网鉴权**：新增 C 多线程转换工具 `gguf-tools/deepseek41_from_oq4e.py`（272 秒完成 `467 GiB` 无损转封装）及 `ds4-server` `--api-key` / `--api-key-file` / `/health` 支持。
+
+---
+
 ## DeepSeek V4.1 Flash on Metal, built on DwarfStar main
 
 This branch is [antirez's DwarfStar](https://github.com/antirez/ds4) (main at
