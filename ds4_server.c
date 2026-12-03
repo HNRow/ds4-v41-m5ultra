@@ -7344,6 +7344,7 @@ static bool http_response(int fd, bool enable_cors, int code, const char *type, 
     const char *reason = code == 200 ? "OK" :
                          code == 204 ? "No Content" :
                          code == 400 ? "Bad Request" :
+                         code == 401 ? "Unauthorized" :
                          code == 404 ? "Not Found" :
                          code == 409 ? "Conflict" :
                          code == 500 ? "Internal Server Error" : "Error";
@@ -7374,6 +7375,16 @@ static bool http_error(int fd, bool enable_cors, int code, const char *msg) {
     bool ok = http_response(fd, enable_cors, code, "application/json", b.ptr);
     buf_free(&b);
     return ok;
+}
+
+/* 功能说明：返回 HTTP 401 鉴权失败 JSON 响应（兼容 OpenAI 与 Anthropic 客户端错误处理）。
+ * 关键参数说明：fd 为客户端套接字描述符，enable_cors 控制是否附加 CORS 响应头。
+ * 返回值说明：发送成功返回 true，否则返回 false。 */
+static bool http_auth_error(int fd, bool enable_cors) {
+    const char *body =
+        "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\","
+        "\"message\":\"Invalid or missing API key.\"}}\n";
+    return http_response(fd, enable_cors, 401, "application/json", body);
 }
 
 static const char *context_length_error_param(const request *r) {
@@ -10657,6 +10668,7 @@ struct server {
     server_image_cache image_cache; /* Protected by inference_mu. */
     bool disable_exact_dsml_tool_replay;
     bool enable_cors;
+    char *api_key;
     pthread_mutex_t tool_mu;
     pthread_mutex_t kv_mu;
     pthread_mutex_t inference_mu;
@@ -16045,6 +16057,7 @@ static void *slot_worker_main(void *arg) {
 typedef struct {
     char method[8];
     char path[256];
+    char auth_token[256];
     char *body;
     size_t body_len;
 } http_request;
@@ -16052,6 +16065,85 @@ typedef struct {
 static void http_request_free(http_request *r) {
     free(r->body);
     memset(r, 0, sizeof(*r));
+}
+
+/* 功能说明：从 HTTP 请求头中提取 Bearer Token 或 x-api-key，用于局域网 API 鉴权。
+ * 关键参数说明：h 为请求头起始指针，n 为请求头字节长度，out 为输出缓冲区，out_cap 为缓冲区容量。
+ * 返回值说明：无（提取到的密钥写入 out，未命中则写入空串）。 */
+static void extract_auth_token(const char *h, size_t n, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return;
+    out[0] = '\0';
+    const char *p = h, *end = h + n;
+    while (p < end) {
+        const char *line = p;
+        while (p < end && *p != '\n') p++;
+        size_t len = (size_t)(p - line);
+        if (len && line[len - 1] == '\r') len--;
+        const char *val = NULL;
+        if (len >= 14 && strncasecmp(line, "Authorization:", 14) == 0) {
+            const char *v = line + 14;
+            while (v < line + len && isspace((unsigned char)*v)) v++;
+            if ((size_t)(line + len - v) >= 7 && strncasecmp(v, "Bearer ", 7) == 0) {
+                val = v + 7;
+            }
+        } else if (len >= 10 && strncasecmp(line, "x-api-key:", 10) == 0) {
+            val = line + 10;
+        }
+        if (val) {
+            const char *vend = line + len;
+            while (val < vend && isspace((unsigned char)*val)) val++;
+            while (vend > val && isspace((unsigned char)vend[-1])) vend--;
+            size_t tlen = (size_t)(vend - val);
+            if (tlen >= out_cap) tlen = out_cap - 1;
+            memcpy(out, val, tlen);
+            out[tlen] = '\0';
+            if (out[0] != '\0') return;
+        }
+        if (p < end) p++;
+    }
+}
+
+/* 功能说明：以常量时间校验 HTTP 请求中的 API 密钥，防止计时侧信道。
+ * 关键参数说明：s 为服务器实例（s->api_key 为空表示未启用鉴权），hr 为已解析的 HTTP 请求。
+ * 返回值说明：鉴权通过返回 true，失败返回 false。 */
+static bool server_check_auth(const server *s, const http_request *hr) {
+    if (!s || !s->api_key || !s->api_key[0]) return true;
+    if (!hr) return false;
+    const size_t want_len = strlen(s->api_key);
+    const size_t got_len = strlen(hr->auth_token);
+    const size_t max_len = want_len > got_len ? want_len : got_len;
+    unsigned char diff = (unsigned char)(want_len != got_len);
+    for (size_t i = 0; i < max_len; i++) {
+        unsigned char a = i < want_len ? (unsigned char)s->api_key[i] : 0u;
+        unsigned char b = i < got_len ? (unsigned char)hr->auth_token[i] : 0u;
+        diff |= (unsigned char)(a ^ b);
+    }
+    return diff == 0u;
+}
+
+/* 功能说明：从文件读取并去除首尾空白的 API 密钥字符串。
+ * 关键参数说明：path 为密钥文件路径。
+ * 返回值说明：成功返回新分配的非空密钥字符串（调用方负责 free），失败退出进程。 */
+static char *load_api_key_file(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        fprintf(stderr, "ds4-server: failed to open api key file %s: %s\n", path, strerror(errno));
+        exit(2);
+    }
+    char raw[512];
+    size_t n = fread(raw, 1, sizeof(raw) - 1, fp);
+    fclose(fp);
+    raw[n] = '\0';
+    char *start = raw;
+    while (*start && isspace((unsigned char)*start)) start++;
+    char *end = raw + strlen(raw);
+    while (end > start && isspace((unsigned char)end[-1])) end--;
+    *end = '\0';
+    if (!*start) {
+        fprintf(stderr, "ds4-server: api key file %s is empty\n", path);
+        exit(2);
+    }
+    return xstrdup(start);
 }
 
 static ssize_t header_end(const char *p, size_t n) {
@@ -16107,6 +16199,7 @@ static bool read_http_request(int fd, http_request *r) {
     if (sscanf(line, "%7s %255s", r->method, r->path) != 2) goto fail;
     char *q = strchr(r->path, '?');
     if (q) *q = '\0';
+    extract_auth_token(b.ptr, (size_t)hend, r->auth_token, sizeof(r->auth_token));
 
     long clen = content_length(b.ptr, (size_t)hend);
     if (clen < 0 || (size_t)clen > max_body) goto fail;
@@ -16341,6 +16434,18 @@ static void *client_main(void *arg) {
         goto done;
     }
 
+    if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/health")) {
+        http_response(fd, s->enable_cors, 200, "application/json", "{\"status\":\"ok\"}\n");
+        http_request_free(&hr);
+        goto done;
+    }
+
+    if (!server_check_auth(s, &hr)) {
+        http_auth_error(fd, s->enable_cors);
+        http_request_free(&hr);
+        goto done;
+    }
+
     if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/models")) {
         send_models(s, fd);
         http_request_free(&hr);
@@ -16490,6 +16595,8 @@ typedef struct {
     bool disable_exact_dsml_tool_replay;
     int tool_memory_max_ids;
     bool enable_cors;
+    const char *api_key;
+    const char *api_key_file;
     int batched_sessions;
     int mixed_prefill_quantum;
     bool mixed_prefill_quantum_set;
@@ -16593,6 +16700,7 @@ static void server_close_resources(server *s) {
     }
     free(s->slot_threads);
     free(s->slots);
+    free(s->api_key);
     pthread_mutex_destroy(&s->tool_mu);
     pthread_mutex_destroy(&s->kv_mu);
     pthread_mutex_destroy(&s->inference_mu);
@@ -16756,6 +16864,10 @@ static server_config parse_options(int argc, char **argv) {
             c.port = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--cors")) {
             c.enable_cors = true;
+        } else if (!strcmp(arg, "--api-key")) {
+            c.api_key = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--api-key-file")) {
+            c.api_key_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--trace")) {
             c.trace_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--batched-session")) {
@@ -17057,6 +17169,22 @@ int main(int argc, char **argv) {
     s.serial_reasoning = cfg.serial_reasoning;
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     s.enable_cors = cfg.enable_cors;
+    {
+        const char *env_key = getenv("DS4_API_KEY");
+        const char *env_file = getenv("DS4_API_KEY_FILE");
+        if (cfg.api_key && cfg.api_key[0]) {
+            s.api_key = xstrdup(cfg.api_key);
+        } else if (cfg.api_key_file && cfg.api_key_file[0]) {
+            s.api_key = load_api_key_file(cfg.api_key_file);
+        } else if (env_key && env_key[0]) {
+            s.api_key = xstrdup(env_key);
+        } else if (env_file && env_file[0]) {
+            s.api_key = load_api_key_file(env_file);
+        }
+        if (s.api_key) {
+            server_log(DS4_LOG_DEFAULT, "ds4-server: API key authentication enabled");
+        }
+    }
     s.slots = xmalloc((size_t)slot_count * sizeof(*s.slots));
     memset(s.slots, 0, (size_t)slot_count * sizeof(*s.slots));
     if (s.batched_mode) {
@@ -18498,6 +18626,40 @@ static void test_context_length_error_uses_protocol_standard_shape(void) {
         close(sv[1]);
     }
     request_free(&a);
+}
+
+/* 功能说明：单元测试 API 密钥提取、常量时间比对及 401 响应格式。
+ * 关键参数说明：无。
+ * 返回值说明：无（通过 TEST_ASSERT 验证断言）。 */
+static void test_api_key_authentication(void) {
+    http_request hr = {0};
+    const char *h1 = "POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer secret-token-123 \r\n\r\n";
+    extract_auth_token(h1, strlen(h1), hr.auth_token, sizeof(hr.auth_token));
+    TEST_ASSERT(!strcmp(hr.auth_token, "secret-token-123"));
+
+    const char *h2 = "POST /v1/messages HTTP/1.1\r\nx-api-key: anthropic-key-456\r\n\r\n";
+    extract_auth_token(h2, strlen(h2), hr.auth_token, sizeof(hr.auth_token));
+    TEST_ASSERT(!strcmp(hr.auth_token, "anthropic-key-456"));
+
+    server s = {0};
+    TEST_ASSERT(server_check_auth(&s, &hr));
+    s.api_key = "anthropic-key-456";
+    TEST_ASSERT(server_check_auth(&s, &hr));
+    s.api_key = "wrong-key";
+    TEST_ASSERT(!server_check_auth(&s, &hr));
+
+    int sv[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] >= 0 && sv[1] >= 0) {
+        TEST_ASSERT(http_auth_error(sv[0], false));
+        shutdown(sv[0], SHUT_WR);
+        char *out = read_socket_text(sv[1]);
+        TEST_ASSERT(strstr(out, "HTTP/1.1 401 Unauthorized") != NULL);
+        TEST_ASSERT(strstr(out, "authentication_error") != NULL);
+        free(out);
+        close(sv[0]);
+        close(sv[1]);
+    }
 }
 
 static void test_cors_headers_are_opt_in(void) {
@@ -25920,6 +26082,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_ladder_select_pattern();
     test_kv_ladder_survives_compaction_pressure();
     test_kv_cache_eviction_keeps_aligned_continued_frontiers();
+    test_api_key_authentication();
 }
 
 #ifndef DS4_SERVER_TEST_NO_MAIN

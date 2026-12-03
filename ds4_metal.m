@@ -610,13 +610,15 @@ static int g_v41_decode_rows;
 void ds4_gpu_dsv41_decode_rows(int on) { g_v41_decode_rows = on; }
 /* ROWS_MMA: only a DSpark block's rows (the drafter's and the verify block's); any other batch keeps the row kernels */
 static inline int ds4_gpu_v41_rows_mma(void) { return g_v41_dspark_rows && ds4_gpu_v41_on(DS4_GPU_V41_ROWS_MMA); }
-/* SHORT_MMA: eight rows outside a DSpark block (a short prefill) on simdgroup matrices with the row kernels' bits; the
- * bits rest on the M1-M4 simdgroup matrices (checked on the M3 Ultra), so M5's matrix units keep the row kernels.
- * BATCH_MMA: 5-7 cross-session decode rows too */
+/* 功能说明：判断短批（8 行非 DSpark 短预填充或 5-7 行跨会话解码）是否启用 simdgroup 矩阵精确内核 SHORT_MMA。
+ * 关键参数说明：n_rows 为当前批次 token 行数。
+ * 返回值说明：启用返回 1，否则返回 0。 */
 static inline int ds4_gpu_v41_short_mma(uint32_t n_rows) {
     return !g_v41_dspark_rows &&
         (n_rows == 8u || (n_rows >= 5u && n_rows < 8u && g_v41_decode_rows && ds4_gpu_v41_on2(DS4_GPU_V41B_BATCH_MMA))) &&
-        ds4_gpu_v41_on(DS4_GPU_V41_SHORT_MMA) && ds4_gpu_device_is_pre_m5_apple_silicon();
+        ds4_gpu_v41_on(DS4_GPU_V41_SHORT_MMA) &&
+        (ds4_gpu_device_is_pre_m5_apple_silicon() ||
+         (ds4_gpu_device_is_m5_apple_silicon() && getenv("DS4_METAL_DISABLE_M5_V41_SHORT_MMA") == NULL));
 }
 /* SHORT_MMA's threadgroup: two simdgroups per simdgroup of the row kernel, and their 2 KiB of half sums */
 #define DS4_SHORT_MMA_SG 8u
@@ -3029,6 +3031,27 @@ int ds4_gpu_device_is_m5_apple_silicon(void) {
     return strncmp(g_metal_device_name, "Apple M5", 8) == 0 &&
            (g_metal_device_name[8] == '\0' ||
             g_metal_device_name[8] == ' ');
+}
+
+/* 功能说明：判断当前 Metal 设备是否为 Apple Silicon（M1-M5 全系列）。
+ * 关键参数说明：无（读取全局设备名称 g_metal_device_name）。
+ * 返回值说明：若为 M1-M5 设备返回 1，否则返回 0。 */
+static inline int ds4_gpu_device_is_pre_m5_or_m5_apple_silicon(void) {
+    return ds4_gpu_device_is_pre_m5_apple_silicon() || ds4_gpu_device_is_m5_apple_silicon();
+}
+
+/* 功能说明：判断当前 Metal 设备是否为 M3 系列或 M5 系列芯片。
+ * 关键参数说明：无（读取全局设备名称 g_metal_device_name）。
+ * 返回值说明：若匹配 M3 或 M5 系列返回 1，否则返回 0。 */
+static inline int ds4_gpu_device_is_m3_or_m5(void) {
+    return ds4_gpu_device_name_contains("M3") || ds4_gpu_device_is_m5_apple_silicon();
+}
+
+/* 功能说明：判断当前 Metal 设备是否为 80 核 Ultra 级芯片（M3 Ultra 或 M5 Ultra）。
+ * 关键参数说明：无（读取全局设备名称 g_metal_device_name）。
+ * 返回值说明：若为 M3 Ultra 或 M5 Ultra 返回 1，否则返回 0。 */
+static inline int ds4_gpu_device_is_m3_or_m5_ultra(void) {
+    return ds4_gpu_device_name_contains("M3 Ultra") || ds4_gpu_device_name_contains("M5 Ultra");
 }
 
 static bool ds4_gpu_ported_m5_decode_feature_enabled(
@@ -7930,8 +7953,9 @@ int ds4_gpu_init(void) {
             return 0;
         }
         g_use_dsv4_head_rms_norm_rope_tail_pipeline =
-            ds4_gpu_device_is_pre_m5_apple_silicon() &&
-            getenv("DS4_METAL_DISABLE_PRE_M5_HEAD_RMS_ROPE_PIPELINE_STATIC") == NULL;
+            ds4_gpu_device_is_pre_m5_or_m5_apple_silicon() &&
+            getenv("DS4_METAL_DISABLE_PRE_M5_HEAD_RMS_ROPE_PIPELINE_STATIC") == NULL &&
+            getenv("DS4_METAL_DISABLE_M5_HEAD_RMS_ROPE_PIPELINE_STATIC") == NULL;
 
         MTLFunctionConstantValues *moe_mv_id_constants = [[MTLFunctionConstantValues alloc] init];
         int16_t moe_mv_id_nsg = 2;
@@ -9942,8 +9966,9 @@ int ds4_gpu_begin_commands(void) {
      * static PSO without paying for environment lookups in every layer. */
     g_use_dsv4_head_rms_norm_rope_tail_pipeline =
         !g_ssd_streaming_mode &&
-        ds4_gpu_device_is_pre_m5_apple_silicon() &&
-        getenv("DS4_METAL_DISABLE_PRE_M5_HEAD_RMS_ROPE_PIPELINE_STATIC") == NULL;
+        ds4_gpu_device_is_pre_m5_or_m5_apple_silicon() &&
+        getenv("DS4_METAL_DISABLE_PRE_M5_HEAD_RMS_ROPE_PIPELINE_STATIC") == NULL &&
+        getenv("DS4_METAL_DISABLE_M5_HEAD_RMS_ROPE_PIPELINE_STATIC") == NULL;
     g_batch_cb_created_ms = ds4_gpu_now_ms();
     ds4_gpu_ctx_residency_flush();
     g_batch_cb = ds4_gpu_new_command_buffer();
@@ -20410,12 +20435,14 @@ int ds4_gpu_matmul_q8_0_tensor(
     return ds4_gpu_matmul_q8_0_tensor_impl(out, model_map, model_size, weight_offset, in_dim, out_dim, x, n_tok, false, 0, NULL);
 }
 
-/* PREFILL_MATMUL: V4.1's prefill Q8 matmuls of 32 or more rows on the M3 Ultra unpack their weights to F16 once and
- * run the F16 tiles. The half weights are the ones the Q8 tiles dequantize, so the results are the same bits. */
+/* 功能说明：在 M3 Ultra / M5 Ultra 上执行 DeepSeek V4.1 预填充 Q8_0 矩阵乘（>=32 行），优先走 M5 NAX 直读路径，非对齐尾块走一次性解包 F16 路径。
+ * 关键参数说明：out 为输出张量，model_map/model_size/weight_offset 指定映射权重范围，in_dim/out_dim 为矩阵维度，x 为输入激活，n_tok 为 token 行数。
+ * 返回值说明：成功派发返回 1，不满足条件或回退返回 0。 */
 int ds4_gpu_dsv41_matmul_q8_0_prefill(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
                                       uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
                                       const ds4_gpu_tensor *x, uint64_t n_tok) {
-    if (n_tok < 32u || !ds4_gpu_v41_on(DS4_GPU_V41_PREFILL_MATMUL) || !ds4_gpu_device_name_contains("M3 Ultra"))
+    if (n_tok < 32u || !ds4_gpu_v41_on(DS4_GPU_V41_PREFILL_MATMUL) || !ds4_gpu_device_is_m3_or_m5_ultra() ||
+        (ds4_gpu_device_is_m5_apple_silicon() && getenv("DS4_METAL_DISABLE_M5_V41_PREFILL_MATMUL") != NULL))
         return 0;
     DS4_TEST_NOTE("ds4_gpu_dsv41_matmul_q8_0_prefill");
     return ds4_gpu_matmul_q8_0_tensor_impl(out, model_map, model_size, weight_offset, in_dim, out_dim, x, n_tok,
@@ -25401,7 +25428,7 @@ static int ds4_gpu_encode_compressor_score_with_ape(
     const uint32_t total_elems = (uint32_t)total_elems64;
 
     const bool use_fused =
-        ds4_gpu_device_name_contains("M3") &&
+        ds4_gpu_device_is_m3_or_m5() &&
         getenv("DS4_METAL_DISABLE_COMPRESSOR_APE_ADD") == NULL;
     if (use_fused) {
         id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline(
@@ -26157,10 +26184,13 @@ static int ds4_gpu_encode_concat_f32_dim1(
     return 1;
 }
 
+/* 功能说明：判断 ratio=4 压缩器是否启用打包融合内核。
+ * 关键参数说明：head_dim 为注意力头维度（支持 128 或 512）。
+ * 返回值说明：启用返回 1，否则返回 0。 */
 static int ds4_gpu_compressor_pack_ratio4_fusion_mode(uint32_t head_dim) {
     const bool default_shape = head_dim == 128u || head_dim == 512u;
     if (getenv("DS4_METAL_DISABLE_COMPRESSOR_RATIO4_PACK_FUSION") != NULL ||
-        !(ds4_gpu_device_name_contains("M3") && default_shape)) {
+        !(ds4_gpu_device_is_m3_or_m5() && default_shape)) {
         return 0;
     }
     if (g_dsv4_compressor_pack_ratio4_pipeline == nil) {
@@ -26198,6 +26228,9 @@ static bool ds4_gpu_buffer_ranges_overlap(
     return b_bytes > (uint64_t)(a_offset - b_offset);
 }
 
+/* 功能说明：判断多行（n_comp > 1）ratio=4 压缩器是否启用直接 Softmax 池化融合内核。
+ * 关键参数说明：head_dim 为头维度，n_comp 为压缩输出行数。
+ * 返回值说明：启用返回 1，否则返回 0。 */
 static int ds4_gpu_compressor_ratio4_direct_pool_mode(
         uint32_t head_dim,
         uint32_t n_comp) {
@@ -26206,7 +26239,7 @@ static int ds4_gpu_compressor_ratio4_direct_pool_mode(
 
     const bool default_shape = head_dim == 128u || head_dim == 512u;
     if (getenv("DS4_METAL_DISABLE_COMPRESSOR_RATIO4_DIRECT_POOL") != NULL ||
-        !(ds4_gpu_device_name_contains("M3") && default_shape)) {
+        !(ds4_gpu_device_is_m3_or_m5() && default_shape)) {
         return 0;
     }
     if (g_dsv4_softmax_pool_ratio4_direct_pipeline == nil) {
@@ -28352,7 +28385,7 @@ int ds4_gpu_matmul_q8_0_kslice_exact_rows_tensor(
         /* Many rows of the two-Mac attention output (the only caller with more than one) reuse each input across
          * eight output rows, without changing the K walk or the SIMD reduction. */
         if (n_rows >= 32u && full_in_dim == 8192u && k_cnt == 4096u && out_dim == 5120u &&
-            mv_dispatch.nsg == 2 && ds4_gpu_device_name_contains("M3 Ultra")) {
+            mv_dispatch.nsg == 2 && ds4_gpu_device_is_m3_or_m5_ultra()) {
             mv_dispatch.function_name = "kernel_mul_mv_q8_0_f32_rows8";
             mv_dispatch.nr0 = 8;
             mv_dispatch.smem = 32u * 8u * sizeof(float);
@@ -29819,8 +29852,9 @@ static int ds4_gpu_encode_flash_attention_raw_heads(
                                  nrows * (2u * (NSUInteger)nwg) * sizeof(float);
 
     const bool use_persistent_zero_mask =
-        ds4_gpu_device_is_pre_m5_apple_silicon() &&
+        ds4_gpu_device_is_pre_m5_or_m5_apple_silicon() &&
         getenv("DS4_METAL_DISABLE_PRE_M5_DECODE_RAW_ZERO_ATTN_MASK") == NULL &&
+        getenv("DS4_METAL_DISABLE_M5_DECODE_RAW_ZERO_ATTN_MASK") == NULL &&
         !g_quality_mode &&
         !g_ssd_streaming_mode &&
         g_tp_split_world == 1;
@@ -31494,7 +31528,7 @@ static int ds4_gpu_encode_flash_attention_gathered_heads(
     if (rows > 1u && has_kvpad) return 0;
     const bool use_shared_kvpad =
         has_kvpad &&
-        ds4_gpu_device_name_contains("M3") &&
+        ds4_gpu_device_is_m3_or_m5() &&
         getenv("DS4_METAL_DISABLE_SHARED_KV_PAD") == NULL;
     const NSUInteger packed_threads = 8u * 32u;
     const NSUInteger packed_shared_bytes =
@@ -32745,11 +32779,14 @@ int ds4_gpu_attention_indexed_mixed_batch_heads_tensor(
         const uint32_t decode_splits = decode_rows ? 12u : 1u;
         const bool split_decode = decode_splits > 1u;
         /* PREFILL_ATTENTION: V4.1's prefill rows (ratio 1 and 2) stage sixteen rows per barrier, as decode does */
-        const bool prefill_rb16 = n_tokens > 8u && ratio <= 2u && !prefill_dual_heads && !g_quality_mode &&
-            !g_ssd_streaming_mode && !ds4_gpu_tp_world_is_two() && ds4_gpu_v41_on(DS4_GPU_V41_PREFILL_ATTENTION);
-        /* PREFILL_MMA: those rows on simdgroup matrices instead, 32 heads of a token per threadgroup (M1-M4) */
+        const bool prefill_rb16 = n_tokens > 8u && ratio <= 2u && !g_quality_mode &&
+            !g_ssd_streaming_mode && !ds4_gpu_tp_world_is_two() && ds4_gpu_v41_on(DS4_GPU_V41_PREFILL_ATTENTION) &&
+            (ds4_gpu_device_is_pre_m5_apple_silicon() ||
+             (ds4_gpu_device_is_m5_apple_silicon() && getenv("DS4_METAL_DISABLE_M5_V41_PREFILL_ATTENTION") == NULL));
+        /* PREFILL_MMA: those rows on simdgroup matrices instead, 32 heads of a token per threadgroup (M1-M5) */
         const bool prefill_mma = prefill_rb16 && n_head % 32u == 0u && ds4_gpu_v41_on(DS4_GPU_V41_PREFILL_MMA) &&
-            ds4_gpu_device_is_pre_m5_apple_silicon();
+            (ds4_gpu_device_is_pre_m5_apple_silicon() ||
+             (ds4_gpu_device_is_m5_apple_silicon() && getenv("DS4_METAL_DISABLE_M5_V41_PREFILL_MMA") == NULL));
         if (prefill_mma) DS4_TEST_NOTE("kernel_dsv41_prefill_attention_mma");
         else if (prefill_rb16) DS4_TEST_NOTE("kernel_dsv41_prefill_attention_rb16");
         id<MTLComputePipelineState> attn_pipeline =
@@ -32907,13 +32944,13 @@ int ds4_gpu_attention_indexed_mixed_batch_heads_tensor(
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tokens, (NSUInteger)n_head / 32u, 1)
                      threadsPerThreadgroup:MTLSizeMake(32, 16, 1)];
             } else {
+                const NSUInteger heads_per_tg = (!prefill_rb16 && prefill_dual_heads) ? 16u : 8u;
                 [enc setThreadgroupMemoryLength:(decode_one_token || prefill_rb16 ? 16u : 1u) *
                                                 128u * 4u * sizeof(uint16_t)
                                         atIndex:0];
                 [enc dispatchThreadgroups:
                         MTLSizeMake((NSUInteger)n_tokens,
-                                    ((NSUInteger)n_head + (prefill_dual_heads ? 15u : 7u)) /
-                                        (prefill_dual_heads ? 16u : 8u),
+                                    ((NSUInteger)n_head + heads_per_tg - 1u) / heads_per_tg,
                                     1)
                      threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
             }
@@ -36427,7 +36464,7 @@ static int ds4_gpu_encode_router_select(
     const bool use_batch_weights_fusion =
         flash_router_fast_path && !g_quality_mode && n_tokens > 1u &&
         g_dsv4_router_weights_batch_pipeline != nil &&
-        ds4_gpu_device_name_contains("M3") &&
+        ds4_gpu_device_is_m3_or_m5() &&
         getenv("DS4_METAL_DISABLE_ROUTER_WEIGHTS_BATCH_FUSION") == NULL &&
         getenv("DS4_METAL_DISABLE_ROUTER_SELECT_FUSION") == NULL;
     if (use_batch_weights_fusion) {
@@ -42623,14 +42660,15 @@ int ds4_gpu_routed_moe_set_selected_override(const int32_t *selected, uint32_t n
 }
 
 
-/* Single-simdgroup MXFP4 decode MoE policy: the nsg=1 pair_swiglu/sum6
- * variants are the pre-M5 Apple-Silicon default for single-token decode
- * (bit-exact; only the row-to-simdgroup mapping changes).  Read on the
- * dispatch path so A/B harnesses can toggle it after engine creation. */
+/* 功能说明：判断单 token 解码是否启用单 simdgroup（nsg=1）MXFP4 路由 MoE 内核。
+ * 关键参数说明：n_tokens 为当前解码 token 数（仅 n_tokens==1 时返回 true）。
+ * 返回值说明：启用返回 true，否则返回 false。 */
 static bool ds4_gpu_mxfp4_moe_decode_nsg1_enabled(uint32_t n_tokens) {
     if (n_tokens != 1) return false;
-    return ds4_gpu_device_is_pre_m5_apple_silicon() &&
-           getenv("DS4_METAL_DISABLE_PRE_M5_MXFP4_MOE_DECODE_NSG1") == NULL;
+    return (ds4_gpu_device_is_pre_m5_apple_silicon() &&
+            getenv("DS4_METAL_DISABLE_PRE_M5_MXFP4_MOE_DECODE_NSG1") == NULL) ||
+           (ds4_gpu_device_is_m5_apple_silicon() &&
+            getenv("DS4_METAL_DISABLE_M5_MXFP4_MOE_DECODE_NSG1") == NULL);
 }
 
 int ds4_gpu_routed_moe_one_tensor(
@@ -42832,8 +42870,11 @@ int ds4_gpu_routed_moe_one_tensor(
             getenv("DS4_METAL_MOE_WRITE_CLAMPED_ACT") != NULL;
         /* The selected nsg=1 encoders dispatch exactly 32 threads. */
         const bool use_mxfp4_moe_decode_tg_multiple =
-            ds4_gpu_device_is_pre_m5_apple_silicon() &&
-            getenv("DS4_METAL_DISABLE_PRE_M5_MXFP4_MOE_DECODE_TG_MULTIPLE") == NULL &&
+            ((ds4_gpu_device_is_pre_m5_apple_silicon() &&
+              getenv("DS4_METAL_DISABLE_PRE_M5_MXFP4_MOE_DECODE_TG_MULTIPLE") == NULL) ||
+             (ds4_gpu_device_is_m5_apple_silicon() &&
+              getenv("DS4_METAL_DISABLE_M5_MXFP4_MOE_DECODE_NSG1") == NULL &&
+              getenv("DS4_METAL_DISABLE_M5_MXFP4_MOE_DECODE_TG_MULTIPLE") == NULL)) &&
             gate_type == DS4_METAL_TENSOR_MXFP4 &&
             down_type == DS4_METAL_TENSOR_MXFP4 &&
             n_tokens == 1 &&
@@ -45657,6 +45698,12 @@ int ds4_gpu_routed_moe_batch_tensor(
         const bool v41_packed = n_total_expert == 384u && expert_in_dim == 5120u &&
             expert_mid_dim == 2304u;
         const uint64_t packed_limit = (v41_packed ? UINT64_C(512) : UINT64_C(256)) << 20;
+        const bool m5_mxfp4_test_compact =
+            (g_test_flags & (DS4_GPU_TEST_MXFP4_PAIR_COMPACT_TILE |
+                             DS4_GPU_TEST_MXFP4_MAP_SCATTER |
+                             DS4_GPU_TEST_MXFP4_PAIR_TAIL_CULL |
+                             DS4_GPU_TEST_MXFP4_DOWN_TAIL_CULL |
+                             DS4_GPU_TEST_MXFP4_DOWN_HALF_LUT)) != 0u;
         const bool use_packed_mpp = use_mm_id && !g_quality_mode &&
             (!g_ssd_streaming_mode || force_resident) && n_tokens >= 512u &&
             n_tokens <= (v41_packed ? 8192u : 4096u) &&
@@ -45664,14 +45711,20 @@ int ds4_gpu_routed_moe_batch_tensor(
             expert_in_dim <= 5120u && expert_mid_dim <= 4096u &&
             packed_header + packed_rows * packed_width * sizeof(uint16_t) <= packed_limit &&
             ds4_gpu_routed_mm_mpp_mask() == 7 &&
+            !m5_mxfp4_test_compact &&
             ((gate_type == DS4_METAL_TENSOR_IQ2_XXS && down_type == DS4_METAL_TENSOR_Q2_K) ||
-             (g_tp_split_world == 2 && gate_type == DS4_METAL_TENSOR_MXFP4 &&
+             ((g_tp_split_world == 2 ||
+               (g_tp_split_world == 1 &&
+                getenv("DS4_V41_EXACT") == NULL &&
+                getenv("DS4_METAL_DISABLE_M5_V41_PACKED_MPP") == NULL)) &&
+              gate_type == DS4_METAL_TENSOR_MXFP4 &&
               down_type == DS4_METAL_TENSOR_MXFP4 &&
               getenv("DS4_METAL_DISABLE_MXFP4_MM_ID_MPP") == NULL)) &&
             getenv("DS4_METAL_DISABLE_ROUTED_MPP_PACKED") == NULL;
         const bool packed_m32n128 = use_packed_mpp && n_tokens >= 8192u &&
             n_total_expert == 384u && expert_in_dim == 5120u && expert_mid_dim == 2304u &&
-            gate_type == DS4_METAL_TENSOR_IQ2_XXS && down_type == DS4_METAL_TENSOR_Q2_K &&
+            ((gate_type == DS4_METAL_TENSOR_IQ2_XXS && down_type == DS4_METAL_TENSOR_Q2_K) ||
+             (gate_type == DS4_METAL_TENSOR_MXFP4 && down_type == DS4_METAL_TENSOR_MXFP4)) &&
             !getenv("DS4_METAL_DISABLE_V41_PACKED_M32N128");
         /* Tiny verification and session batches reuse the fused decode kernels.
          * V4.1 needs scalar reduction order before its BF16/router boundaries
@@ -45752,7 +45805,11 @@ int ds4_gpu_routed_moe_batch_tensor(
          */
         const bool use_mm_id_pair_swiglu =
             use_mm_id &&
+            !use_packed_mpp &&
             !(gate_type == DS4_METAL_TENSOR_IQ2_XXS &&
+              (ds4_gpu_routed_mm_mpp_mask() & 3) == 3) &&
+            !(gate_type == DS4_METAL_TENSOR_MXFP4 &&
+              getenv("DS4_METAL_ENABLE_M5_MXFP4_UNPACKED_MPP") != NULL &&
               (ds4_gpu_routed_mm_mpp_mask() & 3) == 3) &&
             g_tp_split_world != 2 &&    /* pair-swiglu mm kernel lacks expert ownership */
             request_mid_f16 &&
@@ -45772,14 +45829,17 @@ int ds4_gpu_routed_moe_batch_tensor(
         const bool v41_moe_shape = n_total_expert == 384u && n_expert == 6u && expert_in_dim == 5120u &&
             expert_mid_dim == 2304u && out_dim == 5120u;
         const uint32_t mxfp4_large_min = v41_moe_shape && ds4_gpu_v41_on(DS4_GPU_V41_MOE_SHORT_TILES) ? 9u : 2048u;
+        const bool allow_m5_mxfp4_mm_id_compact =
+            ds4_gpu_device_is_m5_apple_silicon() &&
+            getenv("DS4_METAL_DISABLE_M5_MXFP4_MM_ID_COMPACT") == NULL;
         /*
          * The MXFP4 32x32 specialization uses two SIMDgroups and 8 KiB of
          * threadgroup memory, and exactly culls SIMDgroup 1 on at-most-16-row
          * final work items. Balanced full-model A/B at both 2K and 8K makes
-         * it the resident pre-M5 default for large prefill.
+         * it the resident pre-M5 and M5 default for non-packed prefill.
          */
         const bool use_pre_m5_mxfp4_mm_id_pair_swiglu_compact_tile_default =
-            ds4_gpu_device_is_pre_m5_apple_silicon() &&
+            (ds4_gpu_device_is_pre_m5_apple_silicon() || allow_m5_mxfp4_mm_id_compact) &&
             !g_ssd_streaming_mode &&
             n_tokens >= mxfp4_large_min &&
             getenv("DS4_METAL_DISABLE_PRE_M5_MXFP4_MOE_MM_ID_PAIR_SWIGLU_COMPACT_TILE") == NULL;
@@ -45791,12 +45851,12 @@ int ds4_gpu_routed_moe_batch_tensor(
             (use_pre_m5_mxfp4_mm_id_pair_swiglu_compact_tile_default ||
              (g_test_flags & DS4_GPU_TEST_MXFP4_PAIR_COMPACT_TILE) != 0u);
         /*
-         * Token-centric map construction for the compact resident pre-M5 MXFP4
+         * Token-centric map construction for the compact resident MXFP4
          * path. It emits the established work_count/uint2 trailer consumed
          * by the existing padded direct launches and changes no arithmetic.
          */
         const bool use_pre_m5_mxfp4_mm_id_map_scatter_default =
-            ds4_gpu_device_is_pre_m5_apple_silicon() &&
+            (ds4_gpu_device_is_pre_m5_apple_silicon() || allow_m5_mxfp4_mm_id_compact) &&
             n_tokens >= mxfp4_large_min &&
             getenv("DS4_METAL_DISABLE_PRE_M5_MXFP4_MOE_MM_ID_MAP_SCATTER") == NULL;
         const bool use_mxfp4_mm_id_map_scatter =
@@ -45812,11 +45872,10 @@ int ds4_gpu_routed_moe_batch_tensor(
          * On a final occupied 32-row work tile with at most 16 rows, the
          * second SIMDgroup pair has no valid MMA output. The specialized
          * kernel still keeps every thread in staging, barriers, and the
-         * scalar SwiGLU epilogue. Keep the automatic path to the resident pre-M5
-         * shape and prefixes covered by the full-model A/B gate.
+         * scalar SwiGLU epilogue.
          */
         const bool use_pre_m5_mxfp4_mm_id_pair_tail_simdgroup_cull_default =
-            ds4_gpu_device_is_pre_m5_apple_silicon() &&
+            (ds4_gpu_device_is_pre_m5_apple_silicon() || allow_m5_mxfp4_mm_id_compact) &&
             !g_ssd_streaming_mode &&
             n_tokens >= mxfp4_large_min &&
             getenv("DS4_METAL_DISABLE_PRE_M5_MXFP4_MOE_MM_ID_PAIR_TAIL_SIMDGROUP_CULL") == NULL;
@@ -45828,7 +45887,7 @@ int ds4_gpu_routed_moe_batch_tensor(
             (use_pre_m5_mxfp4_mm_id_pair_tail_simdgroup_cull_default ||
              (g_test_flags & DS4_GPU_TEST_MXFP4_PAIR_TAIL_CULL) != 0u);
         const bool use_pre_m5_mxfp4_mm_id_down_tail_simdgroup_cull_default =
-            ds4_gpu_device_is_pre_m5_apple_silicon() &&
+            (ds4_gpu_device_is_pre_m5_apple_silicon() || allow_m5_mxfp4_mm_id_compact) &&
             !g_ssd_streaming_mode &&
             n_tokens >= mxfp4_large_min &&
             getenv("DS4_METAL_DISABLE_PRE_M5_MXFP4_MOE_MM_ID_DOWN_TAIL_SIMDGROUP_CULL") == NULL;
@@ -45842,11 +45901,10 @@ int ds4_gpu_routed_moe_batch_tensor(
              (g_test_flags & DS4_GPU_TEST_MXFP4_DOWN_TAIL_CULL) != 0u);
         /*
          * Exact half-result dequantization table for the resident MXFP4 down
-         * projection. Balanced full-model A/B at 2K and 8K makes it the
-         * pre-M5 Apple-Silicon default for large prefill.
+         * projection.
          */
         const bool use_pre_m5_mxfp4_mm_id_down_half_lut_default =
-            ds4_gpu_device_is_pre_m5_apple_silicon() &&
+            (ds4_gpu_device_is_pre_m5_apple_silicon() || allow_m5_mxfp4_mm_id_compact) &&
             n_tokens >= mxfp4_large_min &&
             getenv("DS4_METAL_DISABLE_PRE_M5_MXFP4_MOE_MM_ID_DOWN_HALF_LUT") == NULL;
         const bool use_mxfp4_mm_id_down_half_lut =
@@ -45965,11 +46023,15 @@ int ds4_gpu_routed_moe_batch_tensor(
             if (use_packed_mpp) {
                 gate_mm_pipeline = up_mm_pipeline =
                     ds4_gpu_get_pipeline(gate_type == DS4_METAL_TENSOR_MXFP4 ?
-                        "kernel_mul_mm_id_mxfp4_mpp_packed" : packed_m32n128 ?
-                        "kernel_mul_mm_id_iq2_xxs_mpp_packed_m32n128" : "kernel_mul_mm_id_iq2_xxs_mpp_packed");
+                        (packed_m32n128 ? "kernel_mul_mm_id_mxfp4_mpp_packed_m32n128" :
+                                          "kernel_mul_mm_id_mxfp4_mpp_packed") :
+                        packed_m32n128 ? "kernel_mul_mm_id_iq2_xxs_mpp_packed_m32n128" :
+                                         "kernel_mul_mm_id_iq2_xxs_mpp_packed");
                 down_mm_pipeline = ds4_gpu_get_pipeline(down_type == DS4_METAL_TENSOR_MXFP4 ?
-                        "kernel_mul_mm_id_mxfp4_mpp_packed" : packed_m32n128 ?
-                        "kernel_mul_mm_id_q2_K_mpp_packed_m32n128" : "kernel_mul_mm_id_q2_K_mpp_packed");
+                        (packed_m32n128 ? "kernel_mul_mm_id_mxfp4_mpp_packed_m32n128" :
+                                          "kernel_mul_mm_id_mxfp4_mpp_packed") :
+                        packed_m32n128 ? "kernel_mul_mm_id_q2_K_mpp_packed_m32n128" :
+                                         "kernel_mul_mm_id_q2_K_mpp_packed");
             }
             if (use_packed_mpp) mm_id_mpp_active = false;
             if (use_mm_id_pair_swiglu) {
@@ -45982,7 +46044,7 @@ int ds4_gpu_routed_moe_batch_tensor(
                  * float arithmetic. */
                 const bool use_mxfp4_mm_id_pair_half_scale =
                     gate_type == DS4_METAL_TENSOR_MXFP4 &&
-                    ds4_gpu_device_is_pre_m5_apple_silicon() &&
+                    (ds4_gpu_device_is_pre_m5_apple_silicon() || allow_m5_mxfp4_mm_id_compact) &&
                     getenv("DS4_METAL_DISABLE_PRE_M5_MXFP4_MM_ID_PAIR_HALF_SCALE") == NULL &&
                     !g_quality_mode &&
                     !g_ssd_streaming_mode &&
